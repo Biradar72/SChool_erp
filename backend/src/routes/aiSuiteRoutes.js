@@ -1,12 +1,91 @@
 import { Router } from 'express'
 import { db } from '../db.js'
 import { canAccessStudent, getParentStudentIds, logAudit, requireAuth, requireRole } from '../auth.js'
+import { generateGeminiText, isGeminiConfigured } from '../geminiAi.js'
 
 const router = Router()
 router.use(requireAuth)
 
+// 1. AI Chapter Summary Generator (Gemini-powered with safe fallback)
+router.post('/chapter-summary', async (req, res) => {
+  const subject = String(req.body?.subject || 'Mathematics').trim()
+  const chapter = String(req.body?.chapter || 'General Concepts').trim()
+  const standard = String(req.body?.standard || '5').trim()
+
+  if (isGeminiConfigured()) {
+    try {
+      const text = await generateGeminiText({
+        systemInstruction: `You are a friendly primary school teacher at B.T. Shahani Navin Hind English Primary School (Classes 1–7, English medium, Pune). Keep language warm, simple, clear and age-appropriate for Standard ${standard}.`,
+        prompt: `Create a short, easy-to-read chapter summary for Standard ${standard} ${subject} — "${chapter}". Include:\n1. Main Ideas (3–4 short bullets)\n2. One Everyday Example\n3. 2 Quick Recall Questions`,
+      })
+      if (text) return res.json({ source: 'gemini', summary: text })
+    } catch {}
+  }
+
+  return res.json({
+    source: 'template',
+    summary: `**Standard ${standard} ${subject} — ${chapter}**\n\n- Understand the main idea of ${chapter} step by step.\n- Practise with small everyday objects and simple examples.\n- Revise key words and solve 2 short practice questions with your teacher.\n\n*(Tip: Add GEMINI_API_KEY on the server to unlock full AI-generated chapter summaries.)*`,
+  })
+})
+
+// 2. AI Quiz Generator (JSON MCQs — Teacher reviews & approves before publishing!)
+router.post('/quiz-generate', requireRole('Admin', 'Teacher'), async (req, res) => {
+  const subject = String(req.body?.subject || 'Mathematics').trim()
+  const chapter = String(req.body?.chapter || 'Fractions').trim()
+  const standard = String(req.body?.standard || '5').trim()
+  const count = Math.max(1, Math.min(10, Number(req.body?.count || 3)))
+
+  if (isGeminiConfigured()) {
+    try {
+      const raw = await generateGeminiText({
+        jsonMode: true,
+        prompt: `Generate ${count} encouraging, age-appropriate multiple-choice questions for Standard ${standard} (${subject} — ${chapter}). No negative marking. Return ONLY a JSON array of objects with keys: question_text, options (array of 4 strings), correct_answer (exact string matching one option), explanation, marks (integer 1-5).`,
+      })
+      const parsed = raw ? JSON.parse(raw) : []
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return res.json({ source: 'gemini', questions: parsed })
+      }
+    } catch {}
+  }
+
+  return res.json({
+    source: 'template',
+    questions: [
+      {
+        question_text: `In ${chapter} (${subject}), which approach helps solve problems carefully?`,
+        options: ['Break into small steps', 'Skip reading', 'Guess randomly', 'Ignore examples'],
+        correct_answer: 'Break into small steps',
+        explanation: 'Breaking problems into small steps makes checking easy!',
+        marks: 2,
+      },
+    ],
+  })
+})
+
+// 3. AI Friendly Study Planner (Gentle, non-pressure schedule)
+router.post('/study-planner', async (req, res) => {
+  const standard = String(req.body?.standard || '5').trim()
+  const minutesPerDay = Math.max(15, Math.min(180, Number(req.body?.minutes_per_day || 45)))
+  const focusTopics = String(req.body?.focus_topics || 'Mathematics and Reading').trim()
+
+  if (isGeminiConfigured()) {
+    try {
+      const text = await generateGeminiText({
+        systemInstruction: 'You are a gentle, encouraging school study coach for Classes 1–7. Avoid pressure or harsh targets.',
+        prompt: `Create a calm 5-day study plan for a Standard ${standard} student with ${minutesPerDay} minutes per day, focusing on: ${focusTopics}. Keep it short with breaks.`,
+      })
+      if (text) return res.json({ source: 'gemini', plan: text })
+    } catch {}
+  }
+
+  return res.json({
+    source: 'template',
+    plan: `**Gentle 5-Day Study Plan (Std ${standard} · ${minutesPerDay} min/day)**\n- **Mon:** ${focusTopics} — read 1 short page & take a 5-min break.\n- **Tue:** Solve 3 easy practice questions with examples.\n- **Wed:** Watch/review chapter summary + 10 min Abacus or Brain Gym.\n- **Thu:** Reading & Writing — write 4 simple sentences.\n- **Fri:** Fun quick quiz + celebrate your effort!`,
+  })
+})
+
 // Friendly, Slow, Voice-Based Multi-Agent RAG AI Teacher
-router.post('/friendly-teacher', (req, res) => {
+router.post('/friendly-teacher', async (req, res) => {
   const studentId = req.body?.student_id ? Number(req.body.student_id) : null
   if (studentId && !canAccessStudent(req.user, studentId)) {
     return res.status(403).json({ error: 'Forbidden: you can only access learning records for your linked child.' })
@@ -114,7 +193,27 @@ router.post('/friendly-teacher', (req, res) => {
     } catch {}
   }
 
+  // Optional live Gemini enhancement while preserving approved textbook grounding!
+  let aiSource = 'guided_rag'
+  if (isGeminiConfigured() && matchedChapter && action === 'teach') {
+    try {
+      const geminiRaw = await generateGeminiText({
+        systemInstruction: `You are a warm, patient primary/school teacher for Standard ${stdInput} (band ${band}), language code "${lang}". Explain ONE small step at a time using 2–3 short sentences, simple everyday examples, and end with one gentle check-for-understanding question. Only teach from the approved chapter "${matchedChapter.chapter_title}" (${matchedChapter.subject_name}). Return JSON with keys: "sentences" (array of 2-3 short strings) and "follow_up_question" (string).`,
+        prompt: `Student question: ${question}`,
+        jsonMode: true,
+        temperature: 0.5,
+      })
+      const parsed = geminiRaw ? JSON.parse(geminiRaw) : null
+      if (parsed && Array.isArray(parsed.sentences) && parsed.sentences.length > 0) {
+        sentences = parsed.sentences.slice(0, 4).map(String)
+        if (parsed.follow_up_question) follow_up_question = String(parsed.follow_up_question)
+        aiSource = 'gemini_rag'
+      }
+    } catch {}
+  }
+
   return res.json({
+    source: aiSource,
     standard_band: band,
     language: lang,
     pipeline: ['Question Understanding Agent', 'Textbook Retrieval Agent', 'Teaching Agent', 'Verification Agent'],

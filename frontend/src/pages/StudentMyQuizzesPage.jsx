@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { CheckCircle2, Clock, ClipboardList, Send } from 'lucide-react'
+import confetti from 'canvas-confetti'
 import { api } from '../api.js'
 
 export default function StudentMyQuizzesPage({ activeChild }) {
@@ -71,6 +72,9 @@ export default function StudentMyQuizzesPage({ activeChild }) {
     setResult(r)
     setActiveQuiz(null)
     setRemainingSec(null)
+    if (r.percentage >= 50) {
+      try { confetti({ particleCount: 70, spread: 60, origin: { y: 0.6 } }) } catch {}
+    }
     setMsg(`Quiz submitted! Auto-score: ${r.auto_marks}/${r.total_marks} (${r.percentage}%).`)
     load()
   }
