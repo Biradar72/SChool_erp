@@ -1,0 +1,10 @@
+{
+  "name": "Smart School AI",
+  "short_name": "SmartSchool",
+  "description": "Daily syllabus-linked learning, Brain Gym, Abacus, Vedic Maths and School Management.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#DDA6A0",
+  "theme_color": "#702C32",
+  "icons": []
+}
