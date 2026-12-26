@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { ArrowUpRight, CheckCircle2, Download, FileText, Printer, RefreshCw, UserPlus, Users } from 'lucide-react'
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { api } from '../api.js'
 
 const TITLES = {
@@ -680,32 +681,70 @@ export default function StudentManagementPage({ view = 'stu-dashboard', user, on
 
       {/* 10. STUDENT ATTENDANCE & ACADEMIC PROGRESS */}
       {view === 'stu-progress' && (
-        <div className="card" style={{ overflowX: 'auto' }}>
-          <h3 style={{ marginTop: 0 }}>Attendance, Exams &amp; Smart Learning Academy Progress</h3>
-          <table>
-            <thead>
-              <tr>
-                <th>Student / Class</th><th>Attendance %</th><th>Exams (Avg %)</th>
-                <th>Abacus</th><th>Vedic</th><th>Brain Gym</th><th>Quizzes</th><th>Writing</th><th>AI Teacher</th>
-              </tr>
-            </thead>
-            <tbody>
-              {progressRows.map((r) => (
-                <tr key={r.id}>
-                  <td><strong>{r.full_name}</strong><div className="muted" style={{ fontSize: 11 }}>{r.class_label} · {r.reg_no}</div></td>
-                  <td><span className={`badge ${r.attendance_pct >= 75 ? 'badge-green' : r.attendance_pct >= 60 ? 'badge-gold' : 'badge-red'}`}>{r.attendance_pct}%</span></td>
-                  <td>{r.exam_count ? `${r.avg_exam_pct}% (${r.exam_count})` : '—'}</td>
-                  <td>{r.abacus_sessions}</td>
-                  <td>{r.vedic_methods}</td>
-                  <td>{r.brain_gym_sessions}</td>
-                  <td>{r.quiz_attempts}</td>
-                  <td>{r.writing_count}</td>
-                  <td>{r.ai_sessions}</td>
+        <div style={{ display: 'grid', gap: 16 }}>
+          {progressRows.length > 0 && (
+            <div className="card">
+              <h3 style={{ marginTop: 0 }}>
+                {user?.role === 'Teacher' ? 'My Class — LMS & Academic Progress Chart' : 'School — LMS & Academic Progress Chart'}
+              </h3>
+              <div style={{ width: '100%', height: 260 }}>
+                <ResponsiveContainer>
+                  <BarChart
+                    data={progressRows.slice(0, 15).map((r) => ({
+                      name: String(r.full_name || '').split(' ')[0],
+                      Attendance: r.attendance_pct || 0,
+                      ExamAvg: r.avg_exam_pct || 0,
+                      Activities: (r.abacus_sessions || 0) + (r.vedic_methods || 0) + (r.brain_gym_sessions || 0) + (r.quiz_attempts || 0) + (r.writing_count || 0) + (r.ai_sessions || 0),
+                    }))}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E5DDD6" />
+                    <XAxis dataKey="name" tick={{ fontSize: 12 }} />
+                    <YAxis tick={{ fontSize: 12 }} />
+                    <Tooltip />
+                    <Bar dataKey="Attendance" fill="#60402F" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="ExamAvg" fill="#B57A4B" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="Activities" fill="#3B7A57" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="muted" style={{ fontSize: 11.5, marginTop: 6 }}>
+                Showing Attendance %, Exam Avg %, and total LMS activities (Abacus + Vedic + Brain Gym + Quizzes + Writing + AI Teacher) for {user?.role === 'Teacher' ? 'your assigned students only' : 'active students'}.
+              </div>
+            </div>
+          )}
+
+          <div className="card" style={{ overflowX: 'auto' }}>
+            <h3 style={{ marginTop: 0 }}>Attendance, Exams &amp; Smart Learning Academy Progress</h3>
+            <table>
+              <thead>
+                <tr>
+                  <th>Student / Class</th><th>Attendance %</th><th>Exams (Avg %)</th>
+                  <th>Abacus</th><th>Vedic</th><th>Brain Gym</th><th>Quizzes</th><th>Writing</th><th>AI Teacher</th><th>Action</th>
                 </tr>
-              ))}
-              {progressRows.length === 0 && <tr><td colSpan={9} className="muted">No active student records yet.</td></tr>}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {progressRows.map((r) => (
+                  <tr key={r.id}>
+                    <td><strong>{r.full_name}</strong><div className="muted" style={{ fontSize: 11 }}>{r.class_label || '—'} · {r.reg_no}</div></td>
+                    <td><span className={`badge ${r.attendance_pct >= 75 ? 'badge-green' : r.attendance_pct >= 60 ? 'badge-gold' : 'badge-red'}`}>{r.attendance_pct}%</span></td>
+                    <td>{r.exam_count ? `${r.avg_exam_pct}% (${r.exam_count})` : '—'}</td>
+                    <td>{r.abacus_sessions}</td>
+                    <td>{r.vedic_methods}</td>
+                    <td>{r.brain_gym_sessions}</td>
+                    <td>{r.quiz_attempts}</td>
+                    <td>{r.writing_count}</td>
+                    <td>{r.ai_sessions}</td>
+                    <td>
+                      <button type="button" className="btn btn-sm" onClick={() => onNavigate?.('stu-profile', r.id)}>
+                        View Profile
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {progressRows.length === 0 && <tr><td colSpan={10} className="muted">No active student records yet for your assigned classes.</td></tr>}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </div>

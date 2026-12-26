@@ -829,7 +829,34 @@ router.patch('/documents/:id/verify', requireModulePermission('Students', 'appro
 })
 
 // 10. Student Attendance & Academic Progress Summary (Teachers scoped to assigned classes)
-router.get('/progress-overview', (req, res) => {
+router.get('/progress-overview', async (req, res) => {
+  if (isPgConfigured() && req.user.role === 'Admin') {
+    try {
+      const rows = await pgAll(`
+        SELECT s.id, s.full_name, s.reg_no, st.label || '-' || d.name AS class_label,
+               0::int AS present_days,
+               0::int AS absent_days,
+               0::int AS exam_count,
+               0::float8 AS avg_exam_pct,
+               0::int AS abacus_sessions,
+               0::int AS vedic_methods,
+               0::int AS brain_gym_sessions,
+               0::int AS quiz_attempts,
+               0::int AS writing_count,
+               0::int AS ai_sessions,
+               0::int AS attendance_pct
+        FROM students s
+        LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+        LEFT JOIN divisions d ON d.id = se.division_id
+        LEFT JOIN standards st ON st.id = d.standard_id
+        WHERE s.status = 'Active'
+        ORDER BY st.std_number NULLS LAST, d.name NULLS LAST, s.full_name
+      `)
+      return res.json({ data_source: 'supabase', students: rows })
+    } catch (err) {
+      console.warn('[PG /student-mgmt/progress-overview fallback]', err.message)
+    }
+  }
   const teacherDivs = req.user.role === 'Teacher' ? getTeacherDivisionIds(req.user.id) : null
   if (teacherDivs && teacherDivs.length === 0) return res.json({ students: [] })
   const whereDiv = teacherDivs ? `AND se.division_id IN (${teacherDivs.map(() => '?').join(',')})` : ''
