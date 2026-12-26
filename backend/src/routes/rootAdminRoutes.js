@@ -26,11 +26,11 @@ router.use(requireRole('Admin'))
 
 // Hard lock: EVERY Root Admin console endpoint requires the system-protected Root Admin
 function requireRootAdmin(req, res, next) {
-  if (!isRootAdminUser(req.user.id)) {
-    logAudit(req.user.id, 'ROOT_ADMIN_ONLY_BLOCKED', 'root_admin', req.user.id, `${req.method} ${req.path}`)
-    return res.status(403).json({ error: 'Only the system-protected Root Admin can perform this action.' })
+  if (req.user?.is_root_admin === true || (!isPgConfigured() && isRootAdminUser(req.user.id))) {
+    return next()
   }
-  next()
+  logAudit(req.user.id, 'ROOT_ADMIN_ONLY_BLOCKED', 'root_admin', req.user.id, `${req.method} ${req.path}`)
+  return res.status(403).json({ error: 'Only the system-protected Root Admin can perform this action.' })
 }
 
 router.use(requireRootAdmin)

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { Router } from 'express'
 import { db } from '../db.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import {
   clearSessionCookie,
   hashPassword,
@@ -110,11 +111,133 @@ function getUserWithContext(userId) {
   return user
 }
 
-router.post('/login', (req, res) => {
+async function getUserWithContextPg(userId) {
+  const row = await pgGet(`
+    SELECT u.id, u.email, u.full_name, u.phone, u.is_active, u.is_root_admin, r.name AS role_name
+    FROM users u JOIN roles r ON r.id = u.role_id
+    WHERE u.id = $1
+  `, [Number(userId)])
+  if (!row) return null
+
+  const user = {
+    id: Number(row.id),
+    email: row.email,
+    full_name: row.full_name,
+    phone: row.phone,
+    role: row.role_name,
+    is_root_admin: row.is_root_admin === true || row.is_root_admin === 1,
+    permissions: [],
+    allowed_sections: [],
+    children: [],
+    assigned_divisions: [],
+    class_teacher_of: [],
+  }
+
+  if (row.role_name === 'Admin') {
+    if (user.is_root_admin) {
+      // System-protected Root Admin always holds full permissions & sections
+      const fullAccess = getSubAdminAccess(row.id)
+      user.permissions = [
+        'manage_students', 'manage_staff', 'manage_academics', 'manage_fees',
+        'manage_comms', 'manage_content', 'manage_operations', 'view_reports', 'view_audit_logs',
+      ]
+      user.allowed_sections = fullAccess?.allowed_sections?.length
+        ? fullAccess.allowed_sections
+        : ['dashboard', 'today', 'students', 'timetable', 'attendance', 'homework', 'marks', 'fees', 'comms', 'transport', 'library', 'ai-teacher', 'abacus', 'vedic', 'brain-gym', 'daily-news', 'writing', 'academy', 'championship', 'ai-suite', 'reports', 'content-hub', 'manage-learning', 'staff', 'audit']
+      user.module_permissions = {}
+      user.scopes = { all_standards: true, all_divisions: true, all_subjects: true }
+    } else {
+      const modRows = await pgAll('SELECT * FROM sub_admin_module_permissions WHERE user_id = $1', [Number(row.id)]).catch(() => [])
+      const matrix = {}
+      for (const m of modRows) {
+        matrix[m.module_name] = {
+          view: Boolean(m.can_view),
+          add: Boolean(m.can_add),
+          edit: Boolean(m.can_edit),
+          delete: Boolean(m.can_delete),
+          approve: Boolean(m.can_approve),
+        }
+      }
+      user.module_permissions = matrix
+      user.scopes = { all_standards: true, all_divisions: true, all_subjects: true }
+    }
+  }
+
+  if (row.role_name === 'Parent') {
+    user.children = await pgAll(`
+      SELECT s.id, s.reg_no, s.full_name, s.dob, s.status,
+             l.code AS preferred_lang_code, l.name AS preferred_language,
+             m.name AS medium, st.std_number, st.label AS standard_label,
+             d.id AS division_id, d.name AS division_name,
+             ps.relationship
+      FROM parent_students ps
+      JOIN students s ON s.id = ps.student_id
+      LEFT JOIN languages l ON l.id = s.preferred_language_id
+      LEFT JOIN mediums m ON m.id = s.medium_id
+      LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+      LEFT JOIN divisions d ON d.id = se.division_id
+      LEFT JOIN standards st ON st.id = d.standard_id
+      WHERE ps.parent_user_id = $1
+      ORDER BY st.std_number DESC NULLS LAST, s.full_name
+    `, [Number(row.id)]).catch(() => [])
+  }
+
+  if (row.role_name === 'Teacher') {
+    user.assigned_divisions = await pgAll(`
+      SELECT DISTINCT d.id AS division_id, d.name AS division_name,
+             st.std_number, st.label AS standard_label,
+             sub.id AS subject_id, sub.name AS subject_name
+      FROM teacher_assignments ta
+      JOIN divisions d ON d.id = ta.division_id
+      JOIN standards st ON st.id = d.standard_id
+      JOIN subjects sub ON sub.id = ta.subject_id
+      WHERE ta.teacher_user_id = $1 AND COALESCE(ta.is_active, TRUE) = TRUE
+      ORDER BY st.std_number, d.name, sub.name
+    `, [Number(row.id)]).catch(() => [])
+    user.class_teacher_of = await pgAll(`
+      SELECT cta.division_id, d.name AS division_name,
+             st.std_number, st.label AS standard_label,
+             st.label || '-' || d.name AS class_label
+      FROM class_teacher_assignments cta
+      JOIN divisions d ON d.id = cta.division_id
+      JOIN standards st ON st.id = d.standard_id
+      WHERE cta.teacher_user_id = $1 AND cta.is_active = TRUE
+      ORDER BY st.std_number, d.name
+    `, [Number(row.id)]).catch(() => [])
+  }
+
+  return user
+}
+
+router.post('/login', async (req, res) => {
   const identifier = String(req.body?.email || req.body?.username || '').trim().toLowerCase()
   const password = String(req.body?.password || '')
   if (!identifier || !password) {
     return res.status(400).json({ error: 'Email/username and password are required.' })
+  }
+
+  if (isPgConfigured()) {
+    try {
+      const raw = await pgGet(`
+        SELECT u.*, r.name AS role_name
+        FROM users u JOIN roles r ON r.id = u.role_id
+        WHERE (LOWER(u.email) = $1 OR LOWER(COALESCE(u.username, '')) = $1)
+          AND u.is_active = TRUE
+      `, [identifier])
+      if (!raw || !verifyPassword(password, raw.password_hash)) {
+        logAudit(null, 'LOGIN_FAILED_PG', 'auth', null, `identifier=${identifier}`)
+        return res.status(401).json({ error: 'Invalid credentials or account not yet activated.' })
+      }
+      const { token, jti, ttl } = signSessionToken(raw)
+      recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
+      setSessionCookie(res, token, ttl)
+      logAudit(raw.id, 'LOGIN_OK_PG', 'auth', raw.id, `role=${raw.role_name}`)
+      const user = await getUserWithContextPg(raw.id)
+      return res.json({ data_source: 'supabase', user })
+    } catch (err) {
+      console.error('[PG /auth/login error]', err.message)
+      return res.status(500).json({ error: 'Database login error. Please try again.' })
+    }
   }
 
   const raw = db
@@ -250,13 +373,34 @@ router.post('/invite/accept', (req, res) => {
 })
 
 // Self-signup creates Parent account only (Admin creates Teacher accounts)
-router.post('/register', (req, res) => {
+router.post('/register', async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase()
   const fullName = String(req.body?.full_name || '').trim()
   const phone = String(req.body?.phone || '').trim().slice(0, 20)
   const password = String(req.body?.password || '')
   if (!email.includes('@') || fullName.length < 2 || password.length < 8) {
     return res.status(400).json({ error: 'Valid email, name (2+ chars), and password (8+ chars) required.' })
+  }
+  if (isPgConfigured()) {
+    try {
+      const existing = await pgGet('SELECT id FROM users WHERE LOWER(email) = $1', [email])
+      if (existing) return res.status(409).json({ error: 'An account with this email already exists.' })
+      const parentRole = await pgGet("SELECT id FROM roles WHERE name = 'Parent'")
+      const ins = await pgQuery(
+        `INSERT INTO users (email, full_name, role_id, password_hash, phone, is_active, account_status)
+         VALUES ($1, $2, $3, $4, $5, TRUE, 'Active') RETURNING id`,
+        [email, fullName, parentRole.id, hashPassword(password), phone]
+      )
+      const raw = await pgGet('SELECT u.*, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1', [ins.rows[0].id])
+      const { token, jti, ttl } = signSessionToken(raw)
+      recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
+      setSessionCookie(res, token, ttl)
+      logAudit(raw.id, 'REGISTER_PARENT_PG', 'users', raw.id, email)
+      const user = await getUserWithContextPg(raw.id)
+      return res.status(201).json({ data_source: 'supabase', user })
+    } catch (err) {
+      return res.status(500).json({ error: `Could not create account: ${err.message}` })
+    }
   }
   if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
     return res.status(409).json({ error: 'An account with this email already exists.' })
@@ -283,7 +427,11 @@ router.post('/logout', (req, res) => {
     if (token) {
       const decoded = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())
       if (decoded?.jti) {
-        db.prepare("UPDATE user_sessions SET revoked_at = datetime('now') WHERE jti = ?").run(decoded.jti)
+        if (isPgConfigured()) {
+          pgQuery('UPDATE user_sessions SET revoked_at = NOW() WHERE jti = $1', [decoded.jti]).catch(() => {})
+        } else {
+          db.prepare("UPDATE user_sessions SET revoked_at = datetime('now') WHERE jti = ?").run(decoded.jti)
+        }
       }
     }
   } catch {}
@@ -291,8 +439,10 @@ router.post('/logout', (req, res) => {
   return res.json({ ok: true })
 })
 
-router.get('/me', requireAuth, (req, res) => {
-  const user = getUserWithContext(req.user.id)
+router.get('/me', requireAuth, async (req, res) => {
+  const user = isPgConfigured()
+    ? await getUserWithContextPg(req.user.id)
+    : getUserWithContext(req.user.id)
   if (!user) {
     clearSessionCookie(res)
     return res.status(401).json({ error: 'User not found' })

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import jwt from 'jsonwebtoken'
 import { db } from './db.js'
+import { isPgConfigured, pgGet, pgQuery } from './pgDb.js'
 
 if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
   throw new Error('FATAL: JWT_SECRET environment variable must be set in production.')
@@ -54,9 +55,17 @@ export function signSessionToken(user) {
 }
 
 export function recordUserSession(userId, jti, req, deviceLabel = 'Web Browser') {
+  const ua = String(req?.headers?.['user-agent'] || '').slice(0, 240)
+  const ip = String(req?.ip || req?.socket?.remoteAddress || '').slice(0, 64)
+  if (isPgConfigured()) {
+    pgQuery(
+      `INSERT INTO user_sessions (user_id, jti, device_label, user_agent, ip_address)
+       VALUES ($1, $2, $3, $4, $5) ON CONFLICT (jti) DO NOTHING`,
+      [Number(userId), jti, String(deviceLabel).slice(0, 80), ua, ip]
+    ).catch(() => {})
+    return
+  }
   try {
-    const ua = String(req?.headers?.['user-agent'] || '').slice(0, 240)
-    const ip = String(req?.ip || req?.socket?.remoteAddress || '').slice(0, 64)
     db.prepare(`
       INSERT INTO user_sessions (user_id, jti, device_label, user_agent, ip_address)
       VALUES (?, ?, ?, ?, ?)
@@ -84,11 +93,46 @@ export function clearSessionCookie(res) {
   })
 }
 
-export function requireAuth(req, res, next) {
+export async function requireAuth(req, res, next) {
   const token = req.cookies?.[COOKIE_NAME]
   if (!token) return res.status(401).json({ error: 'Authentication required' })
   try {
     const payload = jwt.verify(token, JWT_SECRET)
+
+    if (isPgConfigured()) {
+      const row = await pgGet(
+        'SELECT is_active, token_version, is_root_admin FROM users WHERE id = $1',
+        [Number(payload.sub)]
+      )
+      const isActive = row && (row.is_active === true || row.is_active === 1)
+      if (!row || !isActive || (payload.tv && Number(row.token_version) !== Number(payload.tv))) {
+        clearSessionCookie(res)
+        return res.status(401).json({ error: 'Session revoked or account disabled' })
+      }
+      if (payload.jti) {
+        const sess = await pgGet(
+          'SELECT id, revoked_at FROM user_sessions WHERE jti = $1',
+          [payload.jti]
+        )
+        if (sess && sess.revoked_at) {
+          clearSessionCookie(res)
+          return res.status(401).json({ error: 'This device session was revoked' })
+        }
+        if (sess) {
+          pgQuery('UPDATE user_sessions SET last_seen_at = NOW() WHERE id = $1', [sess.id]).catch(() => {})
+        }
+      }
+      req.user = {
+        id: Number(payload.sub),
+        email: payload.email,
+        role: payload.role,
+        name: payload.name,
+        is_root_admin: row.is_root_admin === true || row.is_root_admin === 1,
+        jti: payload.jti || null,
+      }
+      return next()
+    }
+
     const row = db.prepare('SELECT is_active, token_version, is_root_admin FROM users WHERE id = ?').get(payload.sub)
     if (!row || row.is_active !== 1 || (payload.tv && row.token_version !== payload.tv)) {
       clearSessionCookie(res)
