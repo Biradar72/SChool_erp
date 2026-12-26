@@ -145,7 +145,9 @@ export function initNormalizationLayer() {
     'CREATE INDEX IF NOT EXISTS idx_audit_logs_user_action ON audit_logs(user_id, action)',
     'CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id, revoked_at)',
   ]
-  for (const sql of indexes) db.exec(sql)
+  for (const sql of indexes) {
+    try { db.exec(sql) } catch { /* ignore if optional table not yet created */ }
+  }
 
   // Clean FK integrity check (logs only if any orphan exists)
   const fkErrors = db.prepare('PRAGMA foreign_key_check').all()
