@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { Router } from 'express'
 import { db } from '../db.js'
+import { isPgConfigured, pgGet } from '../pgDb.js'
 import { logAudit, requireAuth, requireRole, hashPassword } from '../auth.js'
 import {
   ADMIN_SECTIONS,
@@ -715,22 +716,61 @@ router.get('/settings', (_req, res) => {
 })
 
 // Executive Root Admin Dashboard (strictly Root Admin only)
-router.get('/dashboard', (_req, res) => {
+router.get('/dashboard', async (_req, res) => {
   const today = new Date().toISOString().slice(0, 10)
   const count = (sql, ...args) => db.prepare(sql).get(...args)?.c || 0
 
-  // 1. People counts
-  const totalStudents = count('SELECT COUNT(*) AS c FROM students')
-  const activeStudents = count("SELECT COUNT(*) AS c FROM students WHERE status = 'Active'")
-  const totalTeachers = count("SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Teacher'")
-  const totalParents = count("SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Parent'")
-  const totalSubAdmins = count("SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Admin' AND u.is_root_admin = 0")
-  const disabledAccounts = count('SELECT COUNT(*) AS c FROM users WHERE is_active = 0')
+  // 1 & 2. People and academic structure counts (Supabase PostgreSQL primary when configured)
+  let totalStudents = count('SELECT COUNT(*) AS c FROM students')
+  let activeStudents = count("SELECT COUNT(*) AS c FROM students WHERE status = 'Active'")
+  let totalTeachers = count("SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Teacher'")
+  let totalParents = count("SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Parent'")
+  let totalSubAdmins = count("SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Admin' AND u.is_root_admin = 0")
+  let disabledAccounts = count('SELECT COUNT(*) AS c FROM users WHERE is_active = 0')
+  let totalStandards = count('SELECT COUNT(*) AS c FROM standards')
+  let totalDivisions = count('SELECT COUNT(*) AS c FROM divisions')
+  let totalSubjects = count('SELECT COUNT(*) AS c FROM subjects')
+  let pgFeeRow = null
+  let dataSource = 'sqlite'
 
-  // 2. Academic structure counts
-  const totalStandards = count('SELECT COUNT(*) AS c FROM standards')
-  const totalDivisions = count('SELECT COUNT(*) AS c FROM divisions')
-  const totalSubjects = count('SELECT COUNT(*) AS c FROM subjects')
+  if (isPgConfigured()) {
+    try {
+      const pgCounts = await pgGet(`
+        SELECT
+          (SELECT COUNT(*)::int FROM students) AS total_students,
+          (SELECT COUNT(*)::int FROM students WHERE status = 'Active') AS active_students,
+          (SELECT COUNT(*)::int FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Teacher') AS total_teachers,
+          (SELECT COUNT(*)::int FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Parent') AS total_parents,
+          (SELECT COUNT(*)::int FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Admin' AND u.is_root_admin = FALSE) AS total_sub_admins,
+          (SELECT COUNT(*)::int FROM users WHERE is_active = FALSE) AS disabled_accounts,
+          (SELECT COUNT(*)::int FROM standards) AS total_standards,
+          (SELECT COUNT(*)::int FROM divisions) AS total_divisions,
+          (SELECT COUNT(*)::int FROM subjects) AS total_subjects
+      `)
+      if (pgCounts) {
+        totalStudents = pgCounts.total_students
+        activeStudents = pgCounts.active_students
+        totalTeachers = pgCounts.total_teachers
+        totalParents = pgCounts.total_parents
+        totalSubAdmins = pgCounts.total_sub_admins
+        disabledAccounts = pgCounts.disabled_accounts
+        totalStandards = pgCounts.total_standards
+        totalDivisions = pgCounts.total_divisions
+        totalSubjects = pgCounts.total_subjects
+        dataSource = 'supabase'
+      }
+      pgFeeRow = await pgGet(`
+        SELECT
+          COALESCE(SUM(CASE WHEN status = 'Paid' THEN (amount - concession) ELSE 0 END), 0)::float8 AS collected,
+          COALESCE(SUM(CASE WHEN status != 'Paid' THEN (amount - concession) ELSE 0 END), 0)::float8 AS pending,
+          COUNT(CASE WHEN status != 'Paid' THEN 1 END)::int AS pending_invoices,
+          COUNT(*)::int AS total_invoices
+        FROM fee_invoices
+      `).catch(() => null)
+    } catch (err) {
+      console.warn('[PG /root-admin/dashboard fallback]', err.message)
+    }
+  }
 
   // 3. Today's attendance percentage (with latest date fallback for clarity)
   let attDate = today
@@ -761,7 +801,7 @@ router.get('/dashboard', (_req, res) => {
   const attendancePct = attTotal > 0 ? Math.round((attPresent / attTotal) * 1000) / 10 : 0
 
   // 4. Fees collected and pending
-  const feeRow = db.prepare(`
+  const feeRow = pgFeeRow || db.prepare(`
     SELECT
       COALESCE(SUM(CASE WHEN status = 'Paid' THEN (amount - concession) ELSE 0 END), 0) AS collected,
       COALESCE(SUM(CASE WHEN status != 'Paid' THEN (amount - concession) ELSE 0 END), 0) AS pending,
@@ -906,6 +946,7 @@ router.get('/dashboard', (_req, res) => {
   }
 
   return res.json({
+    data_source: dataSource,
     counts: {
       total_students: totalStudents,
       active_students: activeStudents,
