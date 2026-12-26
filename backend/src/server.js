@@ -146,6 +146,6 @@ app.use((err, _req, res, _next) => {
   return res.status(500).json({ error: 'Internal server error' })
 })
 
-app.listen(PORT, '127.0.0.1', () => {
-  console.log(`B.T. Shahani Navin Hind English Primary School API listening on http://localhost:${PORT}`)
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`B.T. Shahani Navin Hind English Primary School API listening on http://0.0.0.0:${PORT}`)
 })
