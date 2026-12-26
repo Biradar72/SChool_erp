@@ -33,6 +33,7 @@ import teacherPortalRoutes, { initTeacherPortal } from './routes/teacherPortalRo
 import quizMgmtRoutes, { initQuizMgmt } from './routes/quizMgmtRoutes.js'
 import websiteRoutes, { initWebsiteModule } from './routes/websiteRoutes.js'
 import toppersRoutes, { initToppersModule } from './routes/toppersRoutes.js'
+import { checkPgHealth, isPgConfigured } from './pgDb.js'
 
 initDb()
 initRootAdmin()
@@ -111,7 +112,11 @@ const apiLimiter = rateLimit({
   legacyHeaders: false,
 })
 
-app.get('/api/health', (_req, res) => res.json({ status: 'ok', app: 'B.T. Shahani Navin Hind English Primary School' }))
+app.get('/api/health', (_req, res) => res.json({ status: 'ok', app: 'B.T. Shahani Navin Hind English Primary School', postgres_configured: isPgConfigured() }))
+app.get('/api/health/db', async (_req, res) => {
+  const status = await checkPgHealth()
+  return res.status(status.connected ? 200 : 503).json(status)
+})
 app.use('/api/auth', authLimiter, authRoutes)
 app.use('/api/erp', apiLimiter, erpRoutes)
 app.use('/api/learning', apiLimiter, learningRoutes)
@@ -147,6 +152,12 @@ app.use((err, _req, res, _next) => {
   return res.status(500).json({ error: 'Internal server error' })
 })
 
-app.listen(PORT, '0.0.0.0', () => {
+app.listen(PORT, '0.0.0.0', async () => {
   console.log(`B.T. Shahani Navin Hind English Primary School API listening on http://0.0.0.0:${PORT}`)
+  if (isPgConfigured()) {
+    const h = await checkPgHealth()
+    console.log(h.connected ? `[supabase] Connected (${h.latency_ms}ms) counts=${JSON.stringify(h.counts)}` : `[supabase] Connection failed: ${h.error}`)
+  } else {
+    console.log('[supabase] DATABASE_URL not set — running local SQLite mode')
+  }
 })
