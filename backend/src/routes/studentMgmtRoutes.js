@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { Router } from 'express'
 import { db } from '../db.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import {
   canAccessStudent,
   getTeacherDivisionIds,
@@ -82,7 +83,32 @@ const router = Router()
 router.use(requireAuth)
 
 // Metadata for dropdowns
-router.get('/meta', (_req, res) => {
+router.get('/meta', async (_req, res) => {
+  if (isPgConfigured()) {
+    try {
+      const [academic_years, standards, divisions, mediums, streams, languages, parents] = await Promise.all([
+        pgAll('SELECT id, name, is_active FROM academic_years ORDER BY start_date DESC'),
+        pgAll('SELECT id, std_number, label FROM standards ORDER BY std_number'),
+        pgAll(`
+          SELECT d.id, d.standard_id, d.name, st.std_number, st.label || '-' || d.name AS class_label
+          FROM divisions d JOIN standards st ON st.id = d.standard_id
+          ORDER BY st.std_number, d.name
+        `),
+        pgAll('SELECT id, name FROM mediums ORDER BY id'),
+        pgAll('SELECT id, name FROM streams ORDER BY id'),
+        pgAll('SELECT id, name FROM languages ORDER BY id'),
+        pgAll(`
+          SELECT u.id, u.full_name, u.email, u.phone
+          FROM users u JOIN roles r ON r.id = u.role_id
+          WHERE r.name = 'Parent' AND u.is_active = TRUE
+          ORDER BY u.full_name
+        `),
+      ])
+      return res.json({ data_source: 'supabase', academic_years, standards, divisions, mediums, streams, languages, parents })
+    } catch (err) {
+      console.warn('[PG /student-mgmt/meta fallback]', err.message)
+    }
+  }
   const academic_years = db.prepare('SELECT id, name, is_active FROM academic_years ORDER BY start_date DESC').all()
   const standards = db.prepare('SELECT id, std_number, label FROM standards ORDER BY std_number').all()
   const divisions = db.prepare(`
@@ -260,7 +286,47 @@ router.get('/students/:id/profile', (req, res) => {
 router.use(requireRole('Admin', 'Teacher'))
 
 // 1. Students Dashboard KPIs (real DB stats)
-router.get('/dashboard', (_req, res) => {
+router.get('/dashboard', async (_req, res) => {
+  if (isPgConfigured()) {
+    try {
+      const [kpiRow, by_standard, by_medium] = await Promise.all([
+        pgGet(`
+          SELECT
+            (SELECT COUNT(*)::int FROM students) AS total_students,
+            (SELECT COUNT(*)::int FROM students WHERE status = 'Active') AS active_students,
+            (SELECT COUNT(*)::int FROM students WHERE status != 'Active') AS inactive_students,
+            (SELECT COUNT(*)::int FROM students WHERE status = 'Transferred') AS transferred_students,
+            (SELECT COUNT(*)::int FROM students WHERE status = 'Graduated') AS graduated_students,
+            (SELECT COUNT(*)::int FROM students WHERE admission_date >= CURRENT_DATE - INTERVAL '30 days') AS newly_admitted,
+            (SELECT COUNT(*)::int FROM students s WHERE s.status = 'Active' AND NOT EXISTS (SELECT 1 FROM student_documents sd WHERE sd.student_id = s.id)) AS incomplete_docs
+        `),
+        pgAll(`
+          SELECT st.label AS name, COUNT(se.student_id)::int AS count
+          FROM standards st
+          LEFT JOIN divisions d ON d.standard_id = st.id
+          LEFT JOIN student_enrollments se ON se.division_id = d.id AND se.status = 'Active'
+          GROUP BY st.id, st.label, st.std_number
+          ORDER BY st.std_number
+        `),
+        pgAll(`
+          SELECT m.name, COUNT(s.id)::int AS count
+          FROM mediums m
+          LEFT JOIN students s ON s.medium_id = m.id AND s.status = 'Active'
+          GROUP BY m.id, m.name
+          ORDER BY m.id
+        `),
+      ])
+      const pending_applications = db.prepare("SELECT COUNT(*) AS c FROM admissions WHERE status = 'Pending'").get()?.c || 0
+      return res.json({
+        data_source: 'supabase',
+        kpis: { ...kpiRow, pending_applications },
+        by_standard,
+        by_medium,
+      })
+    } catch (err) {
+      console.warn('[PG /student-mgmt/dashboard fallback]', err.message)
+    }
+  }
   const total_students = db.prepare('SELECT COUNT(*) AS c FROM students').get().c
   const active_students = db.prepare("SELECT COUNT(*) AS c FROM students WHERE status = 'Active'").get().c
   const inactive_students = db.prepare("SELECT COUNT(*) AS c FROM students WHERE status != 'Active'").get().c
@@ -307,12 +373,62 @@ router.get('/dashboard', (_req, res) => {
 })
 
 // 2. All Students (with filters + strict Teacher division scoping)
-router.get('/students', (req, res) => {
+router.get('/students', async (req, res) => {
   const status = String(req.query.status || '').trim()
   const standardId = req.query.standard_id ? Number(req.query.standard_id) : null
   const divisionId = req.query.division_id ? Number(req.query.division_id) : null
   const mediumId = req.query.medium_id ? Number(req.query.medium_id) : null
   const search = String(req.query.search || '').trim().toLowerCase()
+
+  if (isPgConfigured() && req.user.role === 'Admin') {
+    try {
+      const pgParams = []
+      let pgWhere = 'WHERE 1=1'
+      if (status) { pgParams.push(status); pgWhere += ` AND s.status = $${pgParams.length}` }
+      if (standardId) { pgParams.push(standardId); pgWhere += ` AND st.id = $${pgParams.length}` }
+      if (divisionId) { pgParams.push(divisionId); pgWhere += ` AND d.id = $${pgParams.length}` }
+      if (mediumId) { pgParams.push(mediumId); pgWhere += ` AND s.medium_id = $${pgParams.length}` }
+
+      let rows = await pgAll(`
+        SELECT s.id, s.reg_no, s.full_name, s.dob, s.gender, s.status, s.admission_date,
+               s.emergency_contact, s.apaar_id, s.blood_group,
+               m.name AS medium_name, l.name AS language_name, str.name AS stream_name,
+               se.id AS enrollment_id, se.division_id, se.roll_no, se.academic_year_id,
+               st.id AS standard_id, st.std_number, st.label AS standard_label,
+               d.name AS division_name, st.label || '-' || d.name AS class_label,
+               pu.full_name AS parent_name, pu.email AS parent_email, pu.phone AS parent_phone,
+               (SELECT COUNT(*)::int FROM student_documents sd WHERE sd.student_id = s.id) AS doc_count
+        FROM students s
+        LEFT JOIN mediums m ON m.id = s.medium_id
+        LEFT JOIN languages l ON l.id = s.preferred_language_id
+        LEFT JOIN streams str ON str.id = s.stream_id
+        LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+        LEFT JOIN divisions d ON d.id = se.division_id
+        LEFT JOIN standards st ON st.id = d.standard_id
+        LEFT JOIN parent_students ps ON ps.student_id = s.id
+        LEFT JOIN users pu ON pu.id = ps.parent_user_id
+        ${pgWhere}
+        ORDER BY st.std_number NULLS LAST, d.name NULLS LAST, se.roll_no NULLS LAST, s.full_name
+      `, pgParams)
+      // De-duplicate in case a student has multiple parents linked
+      const seen = new Set()
+      rows = rows.filter((r) => {
+        if (seen.has(r.id)) return false
+        seen.add(r.id)
+        return true
+      })
+      if (search) {
+        rows = rows.filter((r) =>
+          String(r.full_name || '').toLowerCase().includes(search) ||
+          String(r.reg_no || '').toLowerCase().includes(search) ||
+          String(r.parent_name || '').toLowerCase().includes(search)
+        )
+      }
+      return res.json({ data_source: 'supabase', students: rows })
+    } catch (err) {
+      console.warn('[PG /student-mgmt/students fallback]', err.message)
+    }
+  }
 
   const params = []
   let where = 'WHERE 1=1'
@@ -362,7 +478,7 @@ router.get('/students', (req, res) => {
 })
 
 // 3. Add New Student (multi-section + multi-child parent linking + secure invite)
-router.post('/students', requireModulePermission('Students', 'add'), (req, res) => {
+router.post('/students', requireModulePermission('Students', 'add'), async (req, res) => {
   const b = req.body || {}
   const fullName = String(b.full_name || '').trim()
   const divisionId = Number(b.division_id)
@@ -370,9 +486,7 @@ router.post('/students', requireModulePermission('Students', 'add'), (req, res) 
     return res.status(400).json({ error: 'Student full name and class/division are required.' })
   }
 
-  const regNo = String(b.reg_no || '').trim() || generateRegNo()
-  const activeYearId = Number(b.academic_year_id) ||
-    db.prepare('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').get()?.id || 1
+  const regNo = String(b.reg_no || '').trim() || `BTS-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`
   const mediumId = Number(b.medium_id) || 1
   const langId = Number(b.preferred_language_id) || 1
   const streamId = b.stream_id ? Number(b.stream_id) : null
@@ -380,6 +494,79 @@ router.post('/students', requireModulePermission('Students', 'add'), (req, res) 
   const admissionDate = /^\d{4}-\d{2}-\d{2}$/.test(String(b.admission_date || ''))
     ? String(b.admission_date)
     : new Date().toISOString().slice(0, 10)
+
+  if (isPgConfigured()) {
+    try {
+      const ayRow = b.academic_year_id
+        ? { id: Number(b.academic_year_id) }
+        : await pgGet('SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1')
+      const activeYearId = ayRow?.id || 1
+      const insStu = await pgQuery(`
+        INSERT INTO students (
+          reg_no, full_name, dob, gender, address, emergency_contact, previous_school,
+          admission_date, preferred_language_id, medium_id, stream_id, status,
+          blood_group, apaar_id, udise_pen, aadhaar_last4
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'Active',$12,$13,$14,$15)
+        RETURNING id, reg_no
+      `, [
+        regNo, fullName, b.dob || null, String(b.gender || ''), String(b.address || ''),
+        String(b.emergency_contact || ''), String(b.previous_school || ''), admissionDate,
+        langId, mediumId, streamId, String(b.blood_group || ''),
+        String(b.apaar_id || ''), String(b.udise_pen || ''), String(b.aadhaar_last4 || '').slice(-4),
+      ])
+      const createdStudentId = Number(insStu.rows[0].id)
+      await pgQuery(`
+        INSERT INTO student_enrollments (student_id, academic_year_id, division_id, roll_no, status)
+        VALUES ($1, $2, $3, $4, 'Active')
+      `, [createdStudentId, activeYearId, divisionId, rollNo])
+
+      let linkedParentId = b.existing_parent_id ? Number(b.existing_parent_id) : null
+      let parentInviteLink = null
+      if (!linkedParentId && b.parent_email && b.parent_name) {
+        const existingUser = await pgGet('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [String(b.parent_email).trim()])
+        if (existingUser) {
+          linkedParentId = Number(existingUser.id)
+        } else {
+          const parentRole = await pgGet("SELECT id FROM roles WHERE name = 'Parent'")
+          const randomPw = hashPassword(crypto.randomBytes(24).toString('base64url'))
+          const pr = await pgQuery(
+            `INSERT INTO users (email, full_name, role_id, password_hash, phone, is_active, account_status)
+             VALUES ($1, $2, $3, $4, $5, FALSE, 'Inactive') RETURNING id`,
+            [String(b.parent_email).trim(), String(b.parent_name).trim(), parentRole.id, randomPw, String(b.parent_phone || '')]
+          )
+          linkedParentId = Number(pr.rows[0].id)
+          const rawToken = crypto.randomBytes(24).toString('base64url')
+          const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString()
+          await pgQuery(
+            'INSERT INTO account_invitations (user_id, token_hash, invited_by, expires_at) VALUES ($1, $2, $3, $4)',
+            [linkedParentId, hashInviteToken(rawToken), null, expiresAt]
+          )
+          parentInviteLink = `/?invite=${encodeURIComponent(rawToken)}`
+        }
+      }
+      if (linkedParentId) {
+        await pgQuery(
+          `INSERT INTO parent_students (parent_user_id, student_id, relationship)
+           VALUES ($1, $2, $3) ON CONFLICT (parent_user_id, student_id) DO NOTHING`,
+          [linkedParentId, createdStudentId, String(b.guardian_relation || 'Parent')]
+        )
+      }
+      logAudit(req.user.id, 'STUDENT_CREATE_PG', 'students', createdStudentId, `${regNo} ${fullName}`)
+      return res.status(201).json({
+        ok: true,
+        data_source: 'supabase',
+        id: createdStudentId,
+        reg_no: regNo,
+        linked_parent_id: linkedParentId,
+        parent_invite_link: parentInviteLink,
+      })
+    } catch (e) {
+      return res.status(409).json({ error: `Could not create student in Supabase: ${e.message}` })
+    }
+  }
+
+  const activeYearId = Number(b.academic_year_id) ||
+    db.prepare('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').get()?.id || 1
 
   let createdStudentId
   try {
@@ -442,7 +629,38 @@ router.post('/students', requireModulePermission('Students', 'add'), (req, res) 
 })
 
 // 5. Parent / Guardian Details directory (Teachers see ONLY parents of their assigned divisions)
-router.get('/parents', (req, res) => {
+router.get('/parents', async (req, res) => {
+  if (isPgConfigured() && req.user.role === 'Admin') {
+    try {
+      const parentRows = await pgAll(`
+        SELECT u.id, u.full_name, u.email, u.phone, u.is_active
+        FROM users u JOIN roles r ON r.id = u.role_id
+        WHERE r.name = 'Parent'
+        ORDER BY u.full_name
+      `)
+      const links = await pgAll(`
+        SELECT ps.parent_user_id, s.id, s.full_name, s.reg_no, ps.relationship, se.division_id,
+               st.label || '-' || d.name AS class_label
+        FROM parent_students ps
+        JOIN students s ON s.id = ps.student_id
+        LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+        LEFT JOIN divisions d ON d.id = se.division_id
+        LEFT JOIN standards st ON st.id = d.standard_id
+        ORDER BY s.full_name
+      `)
+      const byParent = new Map()
+      for (const l of links) {
+        if (!byParent.has(l.parent_user_id)) byParent.set(l.parent_user_id, [])
+        byParent.get(l.parent_user_id).push(l)
+      }
+      return res.json({
+        data_source: 'supabase',
+        parents: parentRows.map((p) => ({ ...p, children: byParent.get(p.id) || [] })),
+      })
+    } catch (err) {
+      console.warn('[PG /student-mgmt/parents fallback]', err.message)
+    }
+  }
   const teacherDivs = req.user.role === 'Teacher' ? getTeacherDivisionIds(req.user.id) : null
   if (teacherDivs && teacherDivs.length === 0) return res.json({ parents: [] })
 

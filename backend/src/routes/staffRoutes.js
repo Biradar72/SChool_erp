@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { Router } from 'express'
 import { db } from '../db.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import { hashPassword, logAudit, requireAuth, requireRole } from '../auth.js'
 
 export function initStaffModule() {
@@ -198,8 +199,39 @@ router.use(requireAuth)
 router.use(requireRole('Admin'))
 
 // List all staff (filterable by ?category=Teaching|Non-Teaching)
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   const category = req.query.category
+  if (isPgConfigured()) {
+    try {
+      const pgParams = []
+      let pgWhere = "WHERE r.name IN ('Teacher', 'Admin') AND COALESCE(u.is_root_admin, FALSE) = FALSE"
+      if (category === 'Teaching' || category === 'Non-Teaching') {
+        pgParams.push(category)
+        pgWhere += ` AND COALESCE(sp.staff_category, CASE WHEN r.name = 'Teacher' THEN 'Teaching' ELSE 'Non-Teaching' END) = $${pgParams.length}`
+      }
+      const staff = await pgAll(`
+        SELECT u.id, u.full_name, u.email, u.phone, u.is_active, r.name AS role_name,
+               COALESCE(sp.staff_category, CASE WHEN r.name = 'Teacher' THEN 'Teaching' ELSE 'Non-Teaching' END) AS staff_category,
+               COALESCE(dep.name, 'Academics') AS department,
+               COALESCE(des.name, r.name) AS designation,
+               COALESCE(sp.employee_id, u.employee_id, '') AS employee_id,
+               COALESCE(sp.qualification, '') AS qualification,
+               COALESCE(sp.joining_date::text, '') AS joining_date,
+               COALESCE(sp.monthly_salary, 0)::float8 AS monthly_salary,
+               (SELECT COUNT(*)::int FROM timetables t WHERE t.teacher_user_id = u.id) AS periods_per_week
+        FROM users u
+        JOIN roles r ON r.id = u.role_id
+        LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+        LEFT JOIN departments dep ON dep.id = COALESCE(sp.department_id, u.department_id)
+        LEFT JOIN designations des ON des.id = COALESCE(sp.designation_id, u.designation_id)
+        ${pgWhere}
+        ORDER BY u.full_name
+      `, pgParams)
+      return res.json({ data_source: 'supabase', staff })
+    } catch (err) {
+      console.warn('[PG /staff-mgmt fallback]', err.message)
+    }
+  }
   const params = []
   let where = "WHERE r.name IN ('Teacher', 'Admin') AND COALESCE(u.is_root_admin, 0) = 0"
   if (category === 'Teaching' || category === 'Non-Teaching') {
@@ -228,7 +260,7 @@ router.get('/', (req, res) => {
 })
 
 // Add new Teaching / Non-Teaching staff member
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   const fullName = String(req.body?.full_name || '').trim()
   const email = String(req.body?.email || '').trim().toLowerCase()
   const phone = String(req.body?.phone || '').trim().slice(0, 20)
@@ -243,6 +275,40 @@ router.post('/', (req, res) => {
 
   if (fullName.length < 2 || !email.includes('@')) {
     return res.status(400).json({ error: 'Valid full name and email are required.' })
+  }
+
+  if (isPgConfigured()) {
+    try {
+      const existing = await pgGet('SELECT id FROM users WHERE LOWER(email) = $1', [email])
+      if (existing) {
+        return res.status(409).json({ error: 'An account with this email already exists in Supabase.' })
+      }
+      const roleName = staffCategory === 'Teaching' ? 'Teacher' : 'Admin'
+      const roleRow = await pgGet('SELECT id FROM roles WHERE name = $1', [roleName])
+      const depRes = await pgQuery(
+        'INSERT INTO departments (name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id',
+        [department]
+      )
+      const desRes = await pgQuery(
+        'INSERT INTO designations (name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id',
+        [designation]
+      )
+      const uRes = await pgQuery(`
+        INSERT INTO users (email, full_name, role_id, password_hash, phone, employee_id, department_id, designation_id, is_active, is_root_admin)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, FALSE)
+        RETURNING id
+      `, [email, fullName, roleRow.id, hashPassword(tempPwd), phone, employeeId, depRes.rows[0].id, desRes.rows[0].id])
+      const uid = Number(uRes.rows[0].id)
+      await pgQuery(`
+        INSERT INTO staff_profiles (user_id, employee_id, department_id, designation_id, staff_category, qualification, joining_date, monthly_salary)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `, [uid, employeeId, depRes.rows[0].id, desRes.rows[0].id, staffCategory, qualification, joiningDate || null, monthlySalary])
+
+      logAudit(req.user.id, 'STAFF_CREATED_PG', 'users', uid, `${staffCategory} ${email} (${designation})`)
+      return res.status(201).json({ data_source: 'supabase', id: uid, full_name: fullName, email, staff_category: staffCategory })
+    } catch (err) {
+      return res.status(500).json({ error: `Could not create staff in Supabase: ${err.message}` })
+    }
   }
   if (db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(email)) {
     return res.status(409).json({ error: 'An account with this email already exists.' })
