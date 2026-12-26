@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { Router } from 'express'
 import { db } from '../db.js'
+import { isPgConfigured, pgAll, pgGet } from '../pgDb.js'
 import {
   canAccessStudent,
   getParentStudentIds,
@@ -20,9 +21,55 @@ function deriveGrade(pct) {
   return row?.grade_label || 'N/A'
 }
 
-// Lookup metadata for configurable dropdowns
-router.get('/meta', (_req, res) => {
+// Lookup metadata for configurable dropdowns (Supabase PostgreSQL primary when configured)
+router.get('/meta', async (_req, res) => {
+  if (isPgConfigured()) {
+    try {
+      const [
+        standards,
+        divisions,
+        mediums,
+        streams,
+        languages,
+        subjects,
+        rooms,
+        academic_years,
+        attendance_statuses,
+      ] = await Promise.all([
+        pgAll('SELECT id, std_number, label FROM standards ORDER BY std_number'),
+        pgAll('SELECT d.id, d.standard_id, d.name, st.std_number, st.label AS standard_label FROM divisions d JOIN standards st ON st.id = d.standard_id ORDER BY st.std_number, d.name'),
+        pgAll('SELECT id, name FROM mediums ORDER BY name'),
+        pgAll('SELECT id, name FROM streams ORDER BY name'),
+        pgAll('SELECT id, code, name FROM languages ORDER BY name'),
+        pgAll('SELECT id, code, name FROM subjects ORDER BY name'),
+        pgAll('SELECT id, name, capacity FROM rooms ORDER BY name'),
+        pgAll('SELECT id, name, start_date, end_date, is_active FROM academic_years ORDER BY is_active DESC, name DESC'),
+        pgAll('SELECT id, name FROM attendance_statuses ORDER BY id'),
+      ])
+      return res.json({
+        source: 'supabase',
+        stages: db.prepare('SELECT * FROM education_stages ORDER BY min_std').all(),
+        standards,
+        divisions,
+        mediums,
+        streams,
+        languages,
+        subjects,
+        rooms,
+        academic_years,
+        attendance_statuses,
+        exam_types: db.prepare('SELECT * FROM exam_types ORDER BY id').all(),
+        exams: db.prepare('SELECT e.*, et.name AS exam_type_name FROM exams e JOIN exam_types et ON et.id = e.exam_type_id ORDER BY e.start_date DESC').all(),
+        fee_categories: db.prepare('SELECT * FROM fee_categories ORDER BY name').all(),
+        grade_scales: db.prepare('SELECT * FROM grade_scales ORDER BY min_pct DESC').all(),
+        settings: db.prepare('SELECT * FROM school_settings').all(),
+      })
+    } catch (err) {
+      console.warn('[PG /erp/meta fallback]', err.message)
+    }
+  }
   return res.json({
+    source: 'sqlite',
     stages: db.prepare('SELECT * FROM education_stages ORDER BY min_std').all(),
     standards: db.prepare('SELECT st.*, es.name AS stage_name FROM standards st JOIN education_stages es ON es.id = st.stage_id ORDER BY st.std_number').all(),
     divisions: db.prepare('SELECT d.*, st.std_number, st.label AS standard_label FROM divisions d JOIN standards st ON st.id = d.standard_id ORDER BY st.std_number, d.name').all(),
@@ -41,14 +88,36 @@ router.get('/meta', (_req, res) => {
   })
 })
 
-router.get('/dashboard', (req, res) => {
+router.get('/dashboard', async (req, res) => {
   const { role, id } = req.user
   if (role === 'Admin') {
+    if (isPgConfigured()) {
+      try {
+        const [stuRow, tchRow, feeRow] = await Promise.all([
+          pgGet("SELECT COUNT(*)::int AS c FROM students WHERE status = 'Active'"),
+          pgGet("SELECT COUNT(*)::int AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Teacher'"),
+          pgGet("SELECT COALESCE(SUM(amount - concession), 0)::numeric AS t FROM fee_invoices WHERE status != 'Paid'").catch(() => ({ t: 0 })),
+        ])
+        const pendingApproval = db.prepare('SELECT COUNT(*) AS c FROM learning_items WHERE is_approved = 0').get().c
+        return res.json({
+          source: 'supabase',
+          stats: [
+            { label: 'Active Students', value: stuRow?.c ?? 0 },
+            { label: 'Teachers', value: tchRow?.c ?? 0 },
+            { label: 'Pending Fees', value: `₹${Number(feeRow?.t || 0).toLocaleString('en-IN')}` },
+            { label: 'Pending Content Approvals', value: pendingApproval },
+          ],
+        })
+      } catch (err) {
+        console.warn('[PG /erp/dashboard fallback]', err.message)
+      }
+    }
     const students = db.prepare("SELECT COUNT(*) AS c FROM students WHERE status = 'Active'").get().c
     const teachers = db.prepare("SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Teacher'").get().c
     const pendingFees = db.prepare("SELECT COALESCE(SUM(amount - concession), 0) AS t FROM fee_invoices WHERE status != 'Paid'").get().t
     const pendingApproval = db.prepare('SELECT COUNT(*) AS c FROM learning_items WHERE is_approved = 0').get().c
     return res.json({
+      source: 'sqlite',
       stats: [
         { label: 'Active Students', value: students },
         { label: 'Teachers', value: teachers },
@@ -99,8 +168,26 @@ router.get('/dashboard', (req, res) => {
 })
 
 // Students (strictly scoped)
-router.get('/students', (req, res) => {
+router.get('/students', async (req, res) => {
   if (req.user.role === 'Admin') {
+    if (isPgConfigured()) {
+      try {
+        const rows = await pgAll(`
+          SELECT s.*, l.name AS preferred_language, m.name AS medium, st.std_number, st.label AS standard_label,
+                 d.id AS division_id, d.name AS division_name, se.roll_no
+          FROM students s
+          LEFT JOIN languages l ON l.id = s.preferred_language_id
+          LEFT JOIN mediums m ON m.id = s.medium_id
+          LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+          LEFT JOIN divisions d ON d.id = se.division_id
+          LEFT JOIN standards st ON st.id = d.standard_id
+          ORDER BY st.std_number NULLS LAST, d.name NULLS LAST, s.full_name
+        `)
+        return res.json({ source: 'supabase', students: rows })
+      } catch (err) {
+        console.warn('[PG /erp/students fallback]', err.message)
+      }
+    }
     const rows = db
       .prepare(`
         SELECT s.*, l.name AS preferred_language, m.name AS medium, st.std_number, st.label AS standard_label,
@@ -114,7 +201,7 @@ router.get('/students', (req, res) => {
         ORDER BY st.std_number, d.name, s.full_name
       `)
       .all()
-    return res.json({ students: rows })
+    return res.json({ source: 'sqlite', students: rows })
   }
   if (req.user.role === 'Teacher') {
     const divIds = getTeacherDivisionIds(req.user.id)

@@ -33,7 +33,7 @@ import teacherPortalRoutes, { initTeacherPortal } from './routes/teacherPortalRo
 import quizMgmtRoutes, { initQuizMgmt } from './routes/quizMgmtRoutes.js'
 import websiteRoutes, { initWebsiteModule } from './routes/websiteRoutes.js'
 import toppersRoutes, { initToppersModule } from './routes/toppersRoutes.js'
-import { checkPgHealth, isPgConfigured } from './pgDb.js'
+import { checkPgHealth, ensurePgBootstrap, isPgConfigured } from './pgDb.js'
 
 initDb()
 initRootAdmin()
@@ -155,6 +155,10 @@ app.use((err, _req, res, _next) => {
 app.listen(PORT, '0.0.0.0', async () => {
   console.log(`B.T. Shahani Navin Hind English Primary School API listening on http://0.0.0.0:${PORT}`)
   if (isPgConfigured()) {
+    const boot = await ensurePgBootstrap()
+    if (boot.ok) {
+      console.log(boot.ensured_root_admin ? '[supabase] Seeded protected Root Admin user' : '[supabase] Root Admin verified')
+    }
     const h = await checkPgHealth()
     console.log(h.connected ? `[supabase] Connected (${h.latency_ms}ms) counts=${JSON.stringify(h.counts)}` : `[supabase] Connection failed: ${h.error}`)
   } else {
