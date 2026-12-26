@@ -61,6 +61,7 @@ const ALLOWED_ORIGINS = String(process.env.FRONTEND_ORIGIN || 'http://localhost:
   .map((o) => o.trim().replace(/\/+$/, ''))
   .filter(Boolean)
 
+app.set('trust proxy', 1)
 app.disable('x-powered-by')
 app.use(
   helmet({
