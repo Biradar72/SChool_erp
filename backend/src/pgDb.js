@@ -64,7 +64,7 @@ export async function ensurePgBootstrap() {
     const existing = await pgGet('SELECT id FROM users WHERE LOWER(email) = $1', [rootEmail])
     if (!existing) {
       const adminRole = await pgGet("SELECT id FROM roles WHERE name = 'Admin'")
-      const rootPass = String(process.env.ROOT_ADMIN_PASSWORD || 'Admin@123')
+      const rootPass = String(process.env.ROOT_ADMIN_PASSWORD || 'RootAdmin@123')
       await pgQuery(
         `
           INSERT INTO users (email, username, full_name, role_id, password_hash, phone, is_root_admin, is_active, account_status)
